@@ -46,6 +46,7 @@ interface CountSource {
 }
 let sidebarRows: readonly PendingCountRow[] = [];
 const additionalRows = new Map<symbol, CountSource>();
+let seenRows = new WeakSet<PendingCountRow>();
 const listeners = new Set<() => void>();
 const EMPTY_RESOLUTIONS: LocalElicitationResolutions = {
   heldBySession: new Map(),
@@ -164,58 +165,87 @@ export function cancelLocalElicitationResolution(elicitationId: string, token: n
  * @param rows - Loaded session rows with the server's pending counts.
  */
 export function observeSessionPendingCounts(rows: readonly PendingCountRow[]): void {
+  const previous = sidebarRows;
   sidebarRows = rows;
-  reconcileObservedCounts();
+  reconcileSourceRows(rows, previous, false);
 }
 
-function comparePendingCountRows(left: PendingCountRow, right: PendingCountRow): number {
+function samePendingVersion(left: PendingCountRow, right: PendingCountRow): boolean {
   const revision = left.pending_elicitations_revision;
   const otherRevision = right.pending_elicitations_revision;
   if (revision !== undefined && otherRevision !== undefined && revision !== otherRevision)
-    return revision - otherRevision;
-  return (left.updated_at ?? 0) - (right.updated_at ?? 0);
+    return false;
+  return (left.updated_at ?? 0) === (right.updated_at ?? 0);
 }
 
-function reconcileObservedCounts(reconcileHolds = true): void {
-  const previousRows = lastObservedRows;
-  const selected = new Map<string, { row: PendingCountRow; summary: boolean }>();
-  for (const source of [...additionalRows.values(), { rows: sidebarRows, summary: false }]) {
-    for (const row of source.rows) {
-      const previous = selected.get(row.id);
-      if (previous) {
-        const order = comparePendingCountRows(row, previous.row);
-        if (order < 0 || (order === 0 && source.summary && !previous.summary)) continue;
-      }
-      selected.set(row.id, { row, summary: source.summary });
-    }
+function loadedSources(): CountSource[] {
+  return [...additionalRows.values(), { rows: sidebarRows, summary: false }];
+}
+
+/** Reconcile one source's raw updates and withdrawals. */
+function reconcileSourceRows(
+  rows: readonly PendingCountRow[],
+  previousRows: readonly PendingCountRow[],
+  summary: boolean,
+): void {
+  const previousById = new Map(previousRows.map((row) => [row.id, row]));
+  const currentIds = new Set(rows.map((row) => row.id));
+  const sources = loadedSources();
+  for (const previous of previousRows) {
+    if (currentIds.has(previous.id)) continue;
+    // Removing a source cannot turn another source's older row into a count drop.
+    if (!sources.some((source) => source.rows.some((row) => row.id === previous.id)))
+      lastObservedRows.delete(previous.id);
   }
-  const currentRows = new Map<string, PendingCountRow>();
   let changed = false;
-  for (const [sessionId, { row }] of selected) {
-    const held = heldRow(sessionId);
-    const previous = previousRows.get(sessionId) ?? held;
-    if (
-      previous &&
-      (comparePendingCountRows(row, previous) < 0 || (!reconcileHolds && held !== undefined))
-    ) {
-      currentRows.set(sessionId, previous);
+  for (const incoming of rows) {
+    const oldSourceRow = previousById.get(incoming.id);
+    if (oldSourceRow === incoming) continue;
+    const seen = seenRows.has(incoming);
+    seenRows.add(incoming);
+    const previous = lastObservedRows.get(incoming.id) ?? heldRow(incoming.id);
+    // Re-registering a cached row is not a new server observation.
+    if (oldSourceRow === undefined && seen) {
+      const previousIsSummary = sources.some(
+        (source) => source.summary && previous !== undefined && source.rows.includes(previous),
+      );
+      if (
+        !summary &&
+        !heldRow(incoming.id) &&
+        previousIsSummary &&
+        previous &&
+        samePendingVersion(incoming, previous)
+      )
+        lastObservedRows.set(incoming.id, incoming);
+      else if (!lastObservedRows.has(incoming.id))
+        lastObservedRows.set(incoming.id, previous ?? incoming);
       continue;
     }
-    currentRows.set(sessionId, row);
-    if (!reconcileHolds || previous === undefined) continue;
+    let row = incoming;
+    // Initial equal-version snapshots prefer full rows; a later read can settle a hold.
+    if (summary && oldSourceRow === undefined && !heldRow(incoming.id)) {
+      for (const source of sources) {
+        if (source.summary) continue;
+        const full = source.rows.find(
+          (candidate) => candidate.id === incoming.id && samePendingVersion(candidate, incoming),
+        );
+        if (full) row = full;
+      }
+    }
+    lastObservedRows.set(incoming.id, row);
+    if (previous === undefined) continue;
     const count = row.pending_elicitations_count ?? 0;
     const previousCount = previous.pending_elicitations_count ?? 0;
     if (count < previousCount) {
-      changed = releaseHoldsForCountDrop(sessionId, previousCount - count) || changed;
+      changed = releaseHoldsForCountDrop(incoming.id, previousCount - count) || changed;
     }
     for (const hold of holds.values()) {
-      if (hold.counts.has(sessionId)) {
-        hold.counts.set(sessionId, row);
+      if (hold.counts.has(incoming.id)) {
+        hold.counts.set(incoming.id, row);
         if (count !== previousCount) changed = true;
       }
     }
   }
-  lastObservedRows = currentRows;
   if (changed) publish();
 }
 
@@ -224,15 +254,15 @@ export function createPendingCountSource(summary = false) {
   const key = Symbol();
   return {
     observe(rows: readonly PendingCountRow[]) {
-      // Most recently updated supplemental source wins when versions tie.
+      const previous = additionalRows.get(key)?.rows ?? [];
       additionalRows.delete(key);
       additionalRows.set(key, { rows, summary });
-      reconcileObservedCounts();
+      reconcileSourceRows(rows, previous, summary);
     },
     dispose() {
+      const previous = additionalRows.get(key)?.rows ?? [];
       additionalRows.delete(key);
-      // Unmounting a reader is not a server count drop.
-      reconcileObservedCounts(false);
+      reconcileSourceRows([], previous, summary);
     },
   };
 }
@@ -338,6 +368,7 @@ export function resetLocalElicitationResolutionsForTests(): void {
   holds.clear();
   sidebarRows = [];
   additionalRows.clear();
+  seenRows = new WeakSet();
   lastObservedRows = new Map();
   publish();
 }

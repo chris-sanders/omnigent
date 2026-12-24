@@ -53,39 +53,83 @@ describe("local elicitation resolutions", () => {
     vi.useRealTimers();
   });
 
+  it("shows a new prompt after an authoritative revision reset", () => {
+    const fromReplica = (count: number, revision: number) => ({
+      ...row("session", count),
+      pending_elicitations_revision: revision,
+    });
+    observeSessionPendingCounts([fromReplica(1, 100)]);
+    const token = beginLocalElicitationResolution("a", ["session"]);
+    acknowledgeLocalElicitationResolution("a", token);
+    observeSessionPendingCounts([fromReplica(0, 0)]);
+    observeSessionPendingCounts([fromReplica(1, 0)]);
+    expect(displayedCounts([fromReplica(1, 0)])).toEqual({ session: 1 });
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+  });
+
+  it("accepts a revision reset while another reader still has an older snapshot", () => {
+    const stale = { ...row("session", 1), pending_elicitations_revision: 100 };
+    observeSessionPendingCounts([stale]);
+    renderHook(() => useObserveSessionPendingCounts([stale]));
+    const token = beginLocalElicitationResolution("a", ["session"]);
+    acknowledgeLocalElicitationResolution("a", token);
+    observeSessionPendingCounts([{ ...row("session", 0), pending_elicitations_revision: 0 }]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 0 }]);
+    expect(displayedCounts([row("session", 1)])).toEqual({ session: 1 });
+  });
+
+  it("accepts a new summary count during a hold despite an equal-version full row", () => {
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 0 }]);
+    beginLocalElicitationResolution("a", ["session"]);
+    const summary = { ...row("session", 0), pending_elicitations_revision: 0 };
+    renderHook(() => useObserveSessionPendingCounts([summary], true));
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 0 }]);
+    expect(displayedCounts([row("session", 1)])).toEqual({ session: 1 });
+  });
+
+  it("accepts a genuine count drop despite an earlier update timestamp", () => {
+    observeSessionPendingCounts([{ ...row("session", 1), updated_at: 100 }]);
+    beginLocalElicitationResolution("a", ["session"]);
+    observeSessionPendingCounts([{ ...row("session", 0), updated_at: 1 }]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+    observeSessionPendingCounts([{ ...row("session", 1), updated_at: 1 }]);
+    expect(displayedCounts([row("session", 1)])).toEqual({ session: 1 });
+  });
+
   it("merges roster and detail observations with sidebar counts without erasing either", () => {
-    const roster = [row("roster", 1)];
-    const detail = [row("detail", 1)];
+    const summaryCollision = { ...row("collision", 1), pending_elicitations_revision: 7 };
+    const detailCollision = { ...row("collision", 2), pending_elicitations_revision: 7 };
+    const roster = [row("roster", 1), summaryCollision];
+    const detail = [row("detail", 1), detailCollision];
     const sidebar = [row("sidebar", 1)];
-    renderHook(() => useObserveSessionPendingCounts(roster, true));
     renderHook(() => useObserveSessionPendingCounts(detail));
+    renderHook(() => useObserveSessionPendingCounts(roster, true));
     observeSessionPendingCounts(sidebar);
     beginLocalElicitationResolution("a", ["roster"]);
     beginLocalElicitationResolution("b", ["detail"]);
     beginLocalElicitationResolution("c", ["sidebar"]);
-    expect(displayedCounts([...roster, ...detail, ...sidebar])).toEqual({
-      roster: 0,
-      detail: 0,
-      sidebar: 0,
+    beginLocalElicitationResolution("d", ["collision"]);
+    expect(currentResolutions().heldBySession.get("collision")).toEqual({
+      answers: 1,
+      observedCount: 2,
     });
+    const rows = [roster[0], detail[0], sidebar[0], detailCollision];
+    expect(displayedCounts(rows)).toEqual({ roster: 0, detail: 0, sidebar: 0, collision: 1 });
     observeSessionPendingCounts(sidebar);
-    expect(displayedCounts([...roster, ...detail, ...sidebar])).toEqual({
-      roster: 0,
-      detail: 0,
-      sidebar: 0,
-    });
+    expect(displayedCounts(rows)).toEqual({ roster: 0, detail: 0, sidebar: 0, collision: 1 });
   });
 
-  it("uses a fresher detail count and does not count reader unmount as a drop", () => {
-    const stale = [{ ...row("session", 1), pending_elicitations_revision: 1 }];
-    const fresh = [{ ...row("session", 2), pending_elicitations_revision: 2 }];
-    observeSessionPendingCounts(stale);
-    const detail = renderHook(() => useObserveSessionPendingCounts(fresh));
+  it("prefers a re-mounted full row over an equal-version summary before answering", () => {
+    const full = { ...row("session", 2), pending_elicitations_revision: 7 };
+    const summary = { ...row("session", 1), pending_elicitations_revision: 7 };
+    const first = renderHook(() => useObserveSessionPendingCounts([full]));
+    first.unmount();
+    renderHook(() => useObserveSessionPendingCounts([summary], true));
+    renderHook(() => useObserveSessionPendingCounts([full]));
     beginLocalElicitationResolution("a", ["session"]);
-    expect(displayedCounts(fresh)).toEqual({ session: 1 });
-    act(() => detail.unmount());
-    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
-    expect(displayedCounts(fresh)).toEqual({ session: 1 });
+    expect(currentResolutions().heldBySession.get("session")?.observedCount).toBe(2);
   });
 
   it.each(["revision", "updated_at"] as const)(
@@ -97,12 +141,16 @@ describe("local elicitation resolutions", () => {
           ? { pending_elicitations_revision: version }
           : { updated_at: version }),
       });
-      observeSessionPendingCounts([versioned(1, 1)]);
-      const detail = renderHook(() => useObserveSessionPendingCounts([versioned(2, 2)]));
+      const stale = versioned(1, 1);
+      const fresh = versioned(2, 2);
+      observeSessionPendingCounts([stale]);
+      const detail = renderHook(() => useObserveSessionPendingCounts([fresh]));
       const token = beginLocalElicitationResolution("a", ["session"]);
       acknowledgeLocalElicitationResolution("a", token);
+      expect(displayedCounts([fresh])).toEqual({ session: 1 });
       act(() => detail.unmount());
-      observeSessionPendingCounts([versioned(1, 1)]);
+      expect(displayedCounts([fresh])).toEqual({ session: 1 });
+      observeSessionPendingCounts([stale]);
       expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
       observeSessionPendingCounts([versioned(1, 3)]);
       expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
@@ -111,18 +159,101 @@ describe("local elicitation resolutions", () => {
     },
   );
 
-  it("ignores an older count drop after the fresher reader unmounts", () => {
+  it("does not rewind a hold when another session changes in a stale reader", () => {
+    const stale = { ...row("session", 1), pending_elicitations_revision: 1 };
+    const fresh = { ...row("session", 2), pending_elicitations_revision: 2 };
+    observeSessionPendingCounts([stale, row("other", 0)]);
+    const detail = renderHook(() => useObserveSessionPendingCounts([fresh]));
+    beginLocalElicitationResolution("a", ["session"]);
+    observeSessionPendingCounts([stale, row("other", 1)]);
+    expect(currentResolutions().heldBySession.get("session")?.observedCount).toBe(2);
+    expect(displayedCounts([fresh])).toEqual({ session: 1 });
+    act(() => detail.unmount());
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 0 }]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+  });
+
+  it("keeps a hold when a mounted reader withdraws, then accepts a reset drop", () => {
+    const stale = { ...row("session", 1), pending_elicitations_revision: 1 };
+    const fresh = { ...row("session", 2), pending_elicitations_revision: 2 };
+    observeSessionPendingCounts([stale]);
+    const detail = renderHook(({ rows }) => useObserveSessionPendingCounts(rows), {
+      initialProps: { rows: [fresh] },
+    });
+    const token = beginLocalElicitationResolution("a", ["session"]);
+    acknowledgeLocalElicitationResolution("a", token);
+    detail.rerender({ rows: [] });
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+    expect(displayedCounts([fresh])).toEqual({ session: 1 });
+    observeSessionPendingCounts([stale]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 0 }]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+    observeSessionPendingCounts([{ ...row("session", 2), pending_elicitations_revision: 0 }]);
+    expect(displayedCounts([row("session", 2)])).toEqual({ session: 2 });
+  });
+
+  it("does not treat a re-mounted cached row as a new count drop", () => {
+    const stale = { ...row("session", 1), pending_elicitations_revision: 1 };
+    const fresh = { ...row("session", 2), pending_elicitations_revision: 2 };
+    observeSessionPendingCounts([stale]);
+    const detail = renderHook(() => useObserveSessionPendingCounts([fresh]));
+    beginLocalElicitationResolution("a", ["session"]);
+    act(() => detail.unmount());
+    renderHook(() => useObserveSessionPendingCounts([stale]));
+    expect(currentResolutions().heldBySession.get("session")?.observedCount).toBe(2);
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 0 }]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+  });
+
+  it("retains the baseline when the sidebar unloads, then accepts a detail refresh", () => {
+    const stale = { ...row("session", 1), pending_elicitations_revision: 1 };
+    const fresh = { ...row("session", 2), pending_elicitations_revision: 2 };
+    const detail = renderHook(({ rows }) => useObserveSessionPendingCounts(rows), {
+      initialProps: { rows: [stale] },
+    });
+    observeSessionPendingCounts([fresh]);
+    beginLocalElicitationResolution("a", ["session"]);
+    observeSessionPendingCounts([]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+    expect(displayedCounts([fresh])).toEqual({ session: 1 });
+    detail.rerender({ rows: [{ ...row("session", 1), pending_elicitations_revision: 0 }] });
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+    detail.rerender({ rows: [{ ...row("session", 2), pending_elicitations_revision: 0 }] });
+    expect(displayedCounts([row("session", 2)])).toEqual({ session: 2 });
+  });
+
+  it("accepts a new summary after withdrawal despite an equal-version stale full row", () => {
+    const stale = { ...row("session", 0), pending_elicitations_revision: 0 };
+    const fresh = { ...row("session", 2), pending_elicitations_revision: 100 };
+    observeSessionPendingCounts([stale]);
+    const detail = renderHook(() => useObserveSessionPendingCounts([fresh]));
+    beginLocalElicitationResolution("a", ["session"]);
+    beginLocalElicitationResolution("b", ["session"]);
+    act(() => detail.unmount());
+    const newSummary = { ...row("session", 1), pending_elicitations_revision: 0 };
+    renderHook(() => useObserveSessionPendingCounts([newSummary], true));
+    expect([...currentResolutions().answeredElicitationIds]).toEqual(["b"]);
+    expect(displayedCounts([newSummary])).toEqual({ session: 0 });
+    observeSessionPendingCounts([{ ...row("session", 0), pending_elicitations_revision: 0 }]);
+    expect(currentResolutions().answeredElicitationIds.size).toBe(0);
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 0 }]);
+    expect(displayedCounts([row("session", 1)])).toEqual({ session: 1 });
+  });
+
+  it("accepts a later count drop even at an older revision", () => {
     observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 1 }]);
-    const fresh = [{ ...row("session", 2), pending_elicitations_revision: 2 }];
+    const fresh = [{ ...row("session", 2), pending_elicitations_revision: 100 }];
     const detail = renderHook(() => useObserveSessionPendingCounts(fresh));
     beginLocalElicitationResolution("a", ["session"]);
     act(() => detail.unmount());
-    observeSessionPendingCounts([{ ...row("session", 0), pending_elicitations_revision: 1 }]);
-    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
-    expect(displayedCounts(fresh)).toEqual({ session: 1 });
+    observeSessionPendingCounts([{ ...row("session", 0), pending_elicitations_revision: 3 }]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 3 }]);
+    expect(displayedCounts([row("session", 1)])).toEqual({ session: 1 });
   });
 
-  it("retains a newer same-count revision while the session is unloaded", () => {
+  it("accepts a lower-revision drop after the session unloads", () => {
     const versioned = (count: number, revision: number) => ({
       ...row("session", count),
       pending_elicitations_revision: revision,
@@ -134,9 +265,9 @@ describe("local elicitation resolutions", () => {
     act(() => detail.unmount());
     observeSessionPendingCounts([]);
     observeSessionPendingCounts([versioned(0, 2)]);
-    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
-    observeSessionPendingCounts([versioned(0, 4)]);
     expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+    observeSessionPendingCounts([versioned(1, 2)]);
+    expect(displayedCounts([versioned(1, 2)])).toEqual({ session: 1 });
   });
 
   it("subtracts a held answer from the count of the session it belongs to", () => {
