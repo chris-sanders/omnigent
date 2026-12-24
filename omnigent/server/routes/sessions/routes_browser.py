@@ -27,6 +27,7 @@ from omnigent.runtime import (
     session_stream,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import browser_bridge_authority as _bridge_authority
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -134,6 +135,53 @@ def register_browser_routes(
 ) -> None:
     """Register the browser routes on router."""
 
+    async def _require_bound_runner(
+        request: Request, session_id: str, conversation: Conversation | None
+    ) -> None:
+        """Only the session's bound runner requests actions: its policy runs first.
+
+        :param conversation: The session as the access check read it, or ``None`` when it did
+            not read one (an admin caller, or no permission store); read here then.
+        """
+        if conversation is None:
+            conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if _bridge_authority.is_bound_runner(request, conversation):
+            return
+        _bridge_authority.record_unauthorized_caller(_bridge_authority.ROUTE_ACTION_REQUEST)
+        _logger.info(
+            "browser action_request refused: the caller is not the session's bound runner: session=%s",
+            session_id,
+        )
+        raise OmnigentError(
+            "browser actions are requested by the session's runner",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+    async def _require_session_owner(
+        user_id: str | None, session_id: str, route: str, conversation: Conversation | None
+    ) -> None:
+        """Only the owner's app claims and resolves actions: they run in the owner's browser."""
+        if conversation is None:
+            conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if await asyncio.to_thread(
+            _bridge_authority.is_owner,
+            user_id,
+            conversation,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            return
+        _bridge_authority.record_unauthorized_caller(route)
+        _logger.info(
+            "browser %s refused: the caller is not the session owner: session=%s",
+            route,
+            session_id,
+        )
+        raise OmnigentError(
+            "browser actions are claimed and resolved by the session owner",
+            code=ErrorCode.FORBIDDEN,
+        )
+
     @router.post(
         "/sessions/{session_id}/browser/action_request",
         # Internal embedded-browser flow — hidden from the public API reference.
@@ -182,6 +230,7 @@ def register_browser_routes(
             label_keys=_MAC_CHROME_SESSION_LABEL_KEYS if stamped else None,
             ancestry=ancestry,
         )
+        await _require_bound_runner(request, session_id, access.conversation)
         action = body.get("action")
         args = body.get("args")
         if not isinstance(action, str) or not action:
@@ -385,6 +434,11 @@ def register_browser_routes(
                     return {"claimed": False, "refused": refusal.value}
                 return {"claimed": False, "declined": True}
         else:
+            # An embedded claim runs in the owner's browser, so only the owner's app may take it.
+            # Checked before the head start, so a refused claim waits for nothing.
+            await _require_session_owner(
+                user_id, session_id, _bridge_authority.ROUTE_ACTION_CLAIM, access.conversation
+            )
             mac_action = _mac_chrome_action(session_id, action_id)
             remaining = (
                 mac_action.head_start_ends_at - asyncio.get_running_loop().time()
@@ -530,8 +584,11 @@ def register_browser_routes(
             mismatched claim token or an owner mismatch.
         """
         user_id = _get_user_id(request, auth_provider)
-        await _require_access_and_level(
+        access = await _require_access_and_level(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        await _require_session_owner(
+            user_id, session_id, _bridge_authority.ROUTE_ACTION_RESULT, access.conversation
         )
         claim_token = body.get("claim_token")
         expected = _browser_action_claims.get(action_id)
