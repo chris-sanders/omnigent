@@ -398,6 +398,47 @@ it("follows a listed role session through its states without any request", () =>
   expect(sessionReads).toEqual([]);
 });
 
+it("only re-renders the attention reader when its boolean changes", () => {
+  setSession({ status: "running", pending_elicitations_count: 0 });
+  let renders = 0;
+  const rail = renderHook(
+    () => {
+      renders += 1;
+      return useTeamAttention(PROJECT_ID, members);
+    },
+    {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+            {children}
+          </CapabilitiesProvider>
+        </QueryClientProvider>
+      ),
+    },
+  );
+  expect(rail.result.current).toBe(false);
+  const initial = renders;
+  act(() => setSession({ status: "idle", title: "Updated", pending_elicitations_count: 0 }));
+  expect(rail.result.current).toBe(false);
+  expect(renders).toBe(initial);
+  act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
+  expect(rail.result.current).toBe(true);
+  const awaiting = renders;
+  act(() => setSession({ status: "running", title: "New title", pending_elicitations_count: 1 }));
+  expect(rail.result.current).toBe(true);
+  expect(renders).toBe(awaiting);
+  let token = 0;
+  act(() => {
+    token = beginLocalElicitationResolution("prompt", ["reviewer-1"]);
+  });
+  expect(rail.result.current).toBe(false);
+  const held = renders;
+  act(() => beginLocalElicitationResolution("other", ["other-session"]));
+  expect(renders).toBe(held);
+  act(() => cancelLocalElicitationResolution("prompt", token));
+  expect(rail.result.current).toBe(true);
+});
+
 it("holds a Team member and rail until failure, a new prompt, or the cap", () => {
   vi.useFakeTimers();
   setSession({ status: "running", pending_elicitations_count: 1 });
@@ -411,40 +452,54 @@ it("holds a Team member and rail until failure, a new prompt, or the cap", () =>
     ),
   });
   renderTeam(true);
-  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Needs response",
+  );
   expect(rail.result.current).toBe(true);
 
   let token = 0;
   act(() => {
     token = beginLocalElicitationResolution("prompt", ["reviewer-1"]);
   });
-  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Running",
+  );
   expect(rail.result.current).toBe(false);
   expect(
     client.getQueryData<{ pages: { data: Conversation[] }[] }>(LIST_KEY)?.pages[0].data[0],
   ).toMatchObject({ pending_elicitations_count: 1 });
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
-  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Running",
+  );
   expect(rail.result.current).toBe(false);
 
   act(() => cancelLocalElicitationResolution("prompt", token));
-  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Needs response",
+  );
   expect(rail.result.current).toBe(true);
   act(() => {
     token = beginLocalElicitationResolution("prompt", ["reviewer-1"]);
     acknowledgeLocalElicitationResolution("prompt", token);
   });
   act(() => setSession({ status: "running", pending_elicitations_count: 2 }));
-  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Needs response",
+  );
   expect(rail.result.current).toBe(true);
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
   act(() => {
     token = beginLocalElicitationResolution("replacement", ["reviewer-1"]);
     acknowledgeLocalElicitationResolution("replacement", token);
   });
-  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Running",
+  );
   act(() => vi.advanceTimersByTime(ACKNOWLEDGED_HOLD_CAP_MS));
-  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Needs response",
+  );
   expect(rail.result.current).toBe(true);
 });
 

@@ -2,7 +2,7 @@
 // reflects them, the POST fails, or a timeout passes. Never write the overlay to the
 // react-query cache, so a stream frame already in flight cannot revert an answer.
 
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 
 /** Stop holding a verdict whose POST has not returned after this long. */
@@ -12,10 +12,10 @@ export const ACKNOWLEDGED_HOLD_CAP_MS = 30_000;
 
 interface Hold {
   /**
-   * Each session whose server count still includes this prompt, mapped to that
-   * count as last observed. Only sessions loaded at submit are held.
+   * Each session whose server count still includes this prompt, mapped to its
+   * latest raw row. Only sessions loaded at submit are held.
    */
-  readonly counts: Map<string, number>;
+  readonly counts: Map<string, PendingCountRow>;
   /** Identifies the submission that owns the hold. */
   readonly token: number;
   timer: ReturnType<typeof setTimeout>;
@@ -37,7 +37,7 @@ export interface LocalElicitationResolutions {
 
 // Insertion order is the age order: a re-begun elicitation moves to the end.
 const holds = new Map<string, Hold>();
-let lastObservedCounts = new Map<string, number>();
+let lastObservedRows = new Map<string, PendingCountRow>();
 type PendingCountRow = Pick<Conversation, "id" | "pending_elicitations_count"> &
   Partial<Pick<Conversation, "updated_at" | "pending_elicitations_revision">>;
 interface CountSource {
@@ -58,9 +58,9 @@ function publish(): void {
   const heldBySession = new Map<string, HeldSession>();
   for (const hold of holds.values()) {
     // Every hold on a session carries the same observed count.
-    for (const [sessionId, observedCount] of hold.counts) {
+    for (const [sessionId, row] of hold.counts) {
       const answers = (heldBySession.get(sessionId)?.answers ?? 0) + 1;
-      heldBySession.set(sessionId, { answers, observedCount });
+      heldBySession.set(sessionId, { answers, observedCount: row.pending_elicitations_count ?? 0 });
     }
   }
   resolutions = { heldBySession, answeredElicitationIds: new Set(holds.keys()) };
@@ -92,11 +92,11 @@ function releaseHoldsForCountDrop(sessionId: string, amount: number): boolean {
   return changed;
 }
 
-/** A held session's count as last observed; undefined when no hold has it. */
-function heldCount(sessionId: string): number | undefined {
+/** A held session's last observed row, including its count version. */
+function heldRow(sessionId: string): PendingCountRow | undefined {
   for (const hold of holds.values()) {
-    const count = hold.counts.get(sessionId);
-    if (count !== undefined) return count;
+    const row = hold.counts.get(sessionId);
+    if (row !== undefined) return row;
   }
   return undefined;
 }
@@ -121,10 +121,10 @@ export function beginLocalElicitationResolution(
   if (previous !== undefined) clearTimeout(previous.timer);
   holds.delete(elicitationId);
   lastToken += 1;
-  const counts = new Map<string, number>();
+  const counts = new Map<string, PendingCountRow>();
   for (const sessionId of sessionIds) {
-    const count = lastObservedCounts.get(sessionId);
-    if (count !== undefined) counts.set(sessionId, count);
+    const row = lastObservedRows.get(sessionId);
+    if (row !== undefined) counts.set(sessionId, row);
   }
   holds.set(elicitationId, {
     counts,
@@ -168,73 +168,83 @@ export function observeSessionPendingCounts(rows: readonly PendingCountRow[]): v
   reconcileObservedCounts();
 }
 
+function comparePendingCountRows(left: PendingCountRow, right: PendingCountRow): number {
+  const revision = left.pending_elicitations_revision;
+  const otherRevision = right.pending_elicitations_revision;
+  if (revision !== undefined && otherRevision !== undefined && revision !== otherRevision)
+    return revision - otherRevision;
+  return (left.updated_at ?? 0) - (right.updated_at ?? 0);
+}
+
 function reconcileObservedCounts(reconcileHolds = true): void {
-  const previousCounts = lastObservedCounts;
+  const previousRows = lastObservedRows;
   const selected = new Map<string, { row: PendingCountRow; summary: boolean }>();
   for (const source of [...additionalRows.values(), { rows: sidebarRows, summary: false }]) {
     for (const row of source.rows) {
       const previous = selected.get(row.id);
       if (previous) {
-        const revision = row.pending_elicitations_revision;
-        const previousRevision = previous.row.pending_elicitations_revision;
-        if (
-          revision !== undefined &&
-          previousRevision !== undefined &&
-          revision !== previousRevision
-        ) {
-          if (revision < previousRevision) continue;
-        } else if ((row.updated_at ?? 0) !== (previous.row.updated_at ?? 0)) {
-          if ((row.updated_at ?? 0) < (previous.row.updated_at ?? 0)) continue;
-        } else if (source.summary && !previous.summary) continue;
+        const order = comparePendingCountRows(row, previous.row);
+        if (order < 0 || (order === 0 && source.summary && !previous.summary)) continue;
       }
       selected.set(row.id, { row, summary: source.summary });
     }
   }
-  const currentCounts = new Map(
-    [...selected].map(([id, { row }]) => [id, row.pending_elicitations_count ?? 0]),
-  );
-  if (!reconcileHolds) {
-    lastObservedCounts = currentCounts;
-    return;
-  }
+  const currentRows = new Map<string, PendingCountRow>();
   let changed = false;
-  for (const [sessionId, count] of currentCounts) {
-    const previousCount = previousCounts.get(sessionId) ?? heldCount(sessionId);
-    if (previousCount === undefined || count === previousCount) continue;
+  for (const [sessionId, { row }] of selected) {
+    const held = heldRow(sessionId);
+    const previous = previousRows.get(sessionId) ?? held;
+    if (
+      previous &&
+      (comparePendingCountRows(row, previous) < 0 || (!reconcileHolds && held !== undefined))
+    ) {
+      currentRows.set(sessionId, previous);
+      continue;
+    }
+    currentRows.set(sessionId, row);
+    if (!reconcileHolds || previous === undefined) continue;
+    const count = row.pending_elicitations_count ?? 0;
+    const previousCount = previous.pending_elicitations_count ?? 0;
     if (count < previousCount) {
       changed = releaseHoldsForCountDrop(sessionId, previousCount - count) || changed;
     }
     for (const hold of holds.values()) {
       if (hold.counts.has(sessionId)) {
-        hold.counts.set(sessionId, count);
-        changed = true;
+        hold.counts.set(sessionId, row);
+        if (count !== previousCount) changed = true;
       }
     }
   }
-  lastObservedCounts = currentCounts;
+  lastObservedRows = currentRows;
   if (changed) publish();
 }
 
-/** Observe raw rows that can be present without a sidebar list row. */
+/** Register raw rows that can be present without a sidebar list row. */
+export function createPendingCountSource(summary = false) {
+  const key = Symbol();
+  return {
+    observe(rows: readonly PendingCountRow[]) {
+      // Most recently updated supplemental source wins when versions tie.
+      additionalRows.delete(key);
+      additionalRows.set(key, { rows, summary });
+      reconcileObservedCounts();
+    },
+    dispose() {
+      additionalRows.delete(key);
+      // Unmounting a reader is not a server count drop.
+      reconcileObservedCounts(false);
+    },
+  };
+}
+
+/** Observe raw rows for a mounted React reader. */
 export function useObserveSessionPendingCounts(
   rows: readonly PendingCountRow[],
   summary = false,
 ): void {
-  const source = useRef(Symbol());
-  useEffect(() => {
-    // Most recently updated supplemental source wins when versions tie.
-    additionalRows.delete(source.current);
-    additionalRows.set(source.current, { rows, summary });
-    reconcileObservedCounts();
-  }, [rows, summary]);
-  useEffect(() => {
-    const key = source.current;
-    return () => {
-      additionalRows.delete(key);
-      // Unmounting a reader is not a server count drop.
-      reconcileObservedCounts(false);
-    };
-  }, []);
+  const source = useMemo(() => createPendingCountSource(summary), [summary]);
+  useEffect(() => source.observe(rows), [source, rows]);
+  useEffect(() => () => source.dispose(), [source]);
 }
 
 /**
@@ -300,7 +310,8 @@ export function affectedSessionIds(
   return [...affected];
 }
 
-function subscribe(listener: () => void): () => void {
+/** Listen for changes to locally submitted answers. */
+export function subscribeLocalElicitationResolutions(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -315,7 +326,7 @@ export function getLocalElicitationResolutions(): LocalElicitationResolutions {
 /** Current holds; re-renders the caller when they change. */
 export function useLocalElicitationResolutions(): LocalElicitationResolutions {
   return useSyncExternalStore(
-    subscribe,
+    subscribeLocalElicitationResolutions,
     getLocalElicitationResolutions,
     getLocalElicitationResolutions,
   );
@@ -327,6 +338,6 @@ export function resetLocalElicitationResolutionsForTests(): void {
   holds.clear();
   sidebarRows = [];
   additionalRows.clear();
-  lastObservedCounts = new Map();
+  lastObservedRows = new Map();
   publish();
 }

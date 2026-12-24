@@ -88,6 +88,57 @@ describe("local elicitation resolutions", () => {
     expect(displayedCounts(fresh)).toEqual({ session: 1 });
   });
 
+  it.each(["revision", "updated_at"] as const)(
+    "keeps the %s baseline when a fresher detail reader unmounts",
+    (versionField) => {
+      const versioned = (count: number, version: number) => ({
+        ...row("session", count),
+        ...(versionField === "revision"
+          ? { pending_elicitations_revision: version }
+          : { updated_at: version }),
+      });
+      observeSessionPendingCounts([versioned(1, 1)]);
+      const detail = renderHook(() => useObserveSessionPendingCounts([versioned(2, 2)]));
+      const token = beginLocalElicitationResolution("a", ["session"]);
+      acknowledgeLocalElicitationResolution("a", token);
+      act(() => detail.unmount());
+      observeSessionPendingCounts([versioned(1, 1)]);
+      expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+      observeSessionPendingCounts([versioned(1, 3)]);
+      expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+      observeSessionPendingCounts([versioned(2, 4)]);
+      expect(displayedCounts([versioned(2, 4)])).toEqual({ session: 2 });
+    },
+  );
+
+  it("ignores an older count drop after the fresher reader unmounts", () => {
+    observeSessionPendingCounts([{ ...row("session", 1), pending_elicitations_revision: 1 }]);
+    const fresh = [{ ...row("session", 2), pending_elicitations_revision: 2 }];
+    const detail = renderHook(() => useObserveSessionPendingCounts(fresh));
+    beginLocalElicitationResolution("a", ["session"]);
+    act(() => detail.unmount());
+    observeSessionPendingCounts([{ ...row("session", 0), pending_elicitations_revision: 1 }]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+    expect(displayedCounts(fresh)).toEqual({ session: 1 });
+  });
+
+  it("retains a newer same-count revision while the session is unloaded", () => {
+    const versioned = (count: number, revision: number) => ({
+      ...row("session", count),
+      pending_elicitations_revision: revision,
+    });
+    observeSessionPendingCounts([versioned(1, 1)]);
+    const detail = renderHook(() => useObserveSessionPendingCounts([versioned(1, 2)]));
+    beginLocalElicitationResolution("a", ["session"]);
+    observeSessionPendingCounts([versioned(1, 3)]);
+    act(() => detail.unmount());
+    observeSessionPendingCounts([]);
+    observeSessionPendingCounts([versioned(0, 2)]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+    observeSessionPendingCounts([versioned(0, 4)]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(false);
+  });
+
   it("subtracts a held answer from the count of the session it belongs to", () => {
     observeSessionPendingCounts([row("sess_1", 1), row("sess_2", 1)]);
     beginLocalElicitationResolution("elicit_a", ["sess_1"]);

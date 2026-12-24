@@ -2,7 +2,15 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // A Factory project's team beside its board: the Lead and the active roles, each opening
 // its session. Editing the team opens the full editor, which keeps its own permissions.
 
-import { useEffect, useId, useMemo, useRef, useSyncExternalStore, type MouseEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  type MouseEvent,
+} from "react";
 import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
@@ -18,6 +26,9 @@ import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import {
   applyLocalElicitationResolutions,
+  createPendingCountSource,
+  getLocalElicitationResolutions,
+  subscribeLocalElicitationResolutions,
   useLocalElicitationResolutions,
   useObserveSessionPendingCounts,
 } from "@/lib/localElicitationResolutions";
@@ -113,6 +124,7 @@ interface TeamCache {
 function useTeamCache<T>(
   roles: ProjectIdentity[] | undefined,
   select: (cache: TeamCache, previous?: T) => T,
+  observeRail = false,
 ) {
   const client = useQueryClient();
   const store = useMemo(() => {
@@ -123,6 +135,16 @@ function useTeamCache<T>(
     const cache = client.getQueryCache();
     const sources: TeamCache = { ids, lists: new Set(), details: new Map() };
     const { lists, details } = sources;
+    let countSource: ReturnType<typeof createPendingCountSource> | undefined;
+    let observedRows: TeamRows | undefined;
+
+    function observeRows() {
+      if (!countSource) return;
+      const next = selectedTeamRows(sources, observedRows, true);
+      if (next === observedRows) return;
+      observedRows = next;
+      countSource.observe([...next.values()].filter((row): row is Conversation => Boolean(row)));
+    }
 
     function update(query: Query, removed = false) {
       const [root, id] = query.queryKey;
@@ -140,14 +162,25 @@ function useTeamCache<T>(
       lists.clear();
       details.clear();
       if (ids.size) for (const query of cache.getAll()) update(query);
+      observeRows();
       return select(sources, previous);
     }
     let snapshot = read();
     function subscribe(changed: () => void) {
       if (!ids.size) return () => undefined;
+      countSource = observeRail ? createPendingCountSource() : undefined;
       // Catch writes between render and subscription, including Strict Mode remounts.
       snapshot = read(snapshot);
-      return cache.subscribe(({ query, type }) => {
+      function publishSelection() {
+        const next = select(sources, snapshot);
+        if (next === snapshot) return;
+        snapshot = next;
+        changed();
+      }
+      const unsubscribeResolutions = observeRail
+        ? subscribeLocalElicitationResolutions(publishSelection)
+        : () => undefined;
+      const unsubscribeCache = cache.subscribe(({ query, type }) => {
         if (type === "observerResultsUpdated") return;
         if (
           type === "observerOptionsUpdated" &&
@@ -156,14 +189,19 @@ function useTeamCache<T>(
         )
           return;
         if (!update(query, type === "removed")) return;
-        const next = select(sources, snapshot);
-        if (next === snapshot) return;
-        snapshot = next;
-        changed();
+        observeRows();
+        publishSelection();
       });
+      return () => {
+        unsubscribeCache();
+        unsubscribeResolutions();
+        countSource?.dispose();
+        countSource = undefined;
+        observedRows = undefined;
+      };
     }
     return { subscribe, getSnapshot: () => snapshot };
-  }, [client, roles, select]);
+  }, [client, roles, select, observeRail]);
   return useSyncExternalStore(store.subscribe, store.getSnapshot);
 }
 
@@ -199,10 +237,6 @@ function panelRows(cache: TeamCache, previous?: TeamRows): TeamRows {
   return selectedTeamRows(cache, previous, false);
 }
 
-function railRows(cache: TeamCache, previous?: TeamRows): TeamRows {
-  return selectedTeamRows(cache, previous, true);
-}
-
 export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | undefined) {
   const featureOn = useFactoryFeature();
   const projects = useMemo(
@@ -210,17 +244,22 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
     [featureOn, projectId, roles],
   );
   const refused = useRefusedTeams(projects);
-  const rows = useTeamCache(featureOn && !refused.has(projectId) ? roles : undefined, railRows);
-  const rawRows = useMemo(
-    () => [...rows.values()].filter((row): row is Conversation => Boolean(row)),
-    [rows],
+  const needsResponse = useCallback(
+    (cache: TeamCache) => {
+      const rows = [...cache.ids].flatMap((id) => {
+        const row = teamSession(cache, id, true);
+        return row && (!row.project_id || row.project_id === projectId) ? [row] : [];
+      });
+      return applyLocalElicitationResolutions(rows, getLocalElicitationResolutions()).some(
+        (row) => getSessionState(row)?.kind === "awaiting",
+      );
+    },
+    [projectId],
   );
-  useObserveSessionPendingCounts(rawRows);
-  const resolutions = useLocalElicitationResolutions();
-  return applyLocalElicitationResolutions(rawRows, resolutions).some(
-    (row) =>
-      (!row.project_id || row.project_id === projectId) &&
-      getSessionState(row)?.kind === "awaiting",
+  return useTeamCache(
+    featureOn && !refused.has(projectId) ? roles : undefined,
+    needsResponse,
+    true,
   );
 }
 
