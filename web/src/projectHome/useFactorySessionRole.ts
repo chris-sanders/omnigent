@@ -19,6 +19,11 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import {
+  applyLocalElicitationResolutions,
+  useLocalElicitationResolutions,
+  useObserveSessionPendingCounts,
+} from "@/lib/localElicitationResolutions";
 import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
 import { joinTitle } from "@/lib/documentTitle";
@@ -72,12 +77,6 @@ function roleIdentities(projectId: string) {
     staleTime: 30_000,
     retry: false,
   });
-}
-
-function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
-  return (
-    session?.state === "waiting for approval" || (session?.pending_elicitations_count ?? 0) > 0
-  );
 }
 
 /** Roles needing a response or with a failed session stay visible even when unpinned. */
@@ -167,6 +166,19 @@ function useSidebarRosterSessionUpdates(
   const watchKey = useId();
   const rostersRef = useRef(rosters);
   rostersRef.current = rosters;
+  const previousSummaryRows = useRef<Conversation[]>([]);
+  const summaryRows = replaceEqualDeep(
+    previousSummaryRows.current,
+    rosters.flatMap(({ projectId, roles }) =>
+      roles.flatMap((role) =>
+        !role.retired && role.active_session?.id === role.active_session_id
+          ? [identitySessionRow(role.active_session, projectId, null)]
+          : [],
+      ),
+    ),
+  );
+  previousSummaryRows.current = summaryRows;
+  useObserveSessionPendingCounts(summaryRows, true);
   const previousWatchedIds = useRef<string[]>([]);
   const watchedIds = replaceEqualDeep(
     previousWatchedIds.current,
@@ -334,6 +346,7 @@ export function useSidebarTeamSessions(
         : [],
     ),
   );
+  const resolutions = useLocalElicitationResolutions();
   return useMemo(() => {
     const hidden = new Set<string>();
     const visible = new Set<string>();
@@ -346,23 +359,25 @@ export function useSidebarTeamSessions(
         const row = loaded.get(sessionId);
         if (row && row.project_id !== id) continue;
         hidden.add(sessionId);
-        if (
-          !role.retired &&
-          (isPinned(id, role) ||
-            (row
-              ? needsAttention(row)
-              : identitySessionAwaiting(role.active_session) ||
-                role.active_session?.state === "error"))
-        ) {
+        const summary =
+          !row && role.active_session?.id === sessionId
+            ? applyLocalElicitationResolutions(
+                [identitySessionRow(role.active_session, id, null)],
+                resolutions,
+              )[0]
+            : undefined;
+        const candidate = row ?? summary;
+        if (!role.retired && (isPinned(id, role) || (candidate && needsAttention(candidate)))) {
           visible.add(sessionId);
-          if (!row && role.active_session?.id === sessionId) {
+          if (summary) {
             const peer = rows.find(
               (session) => session.project_id === id && isOwnedByViewer(session, viewerId),
             );
             const ownerId = peer?.owner ?? (id === folderProjectId ? viewerId : null);
             if (peer || ownerId !== null)
               summaries.set(sessionId, {
-                ...identitySessionRow(role.active_session, id, ownerId),
+                ...summary,
+                owner: ownerId,
                 permission_level: peer?.permission_level ?? null,
                 labels: { "omnigent.project_identity_id": role.id },
               });
@@ -400,7 +415,18 @@ export function useSidebarTeamSessions(
       }),
       ...summaries.values(),
     ];
-  }, [rows, viewerId, projects, loaded, refused, rosters, settings, isPinned, folderProjectId]);
+  }, [
+    rows,
+    viewerId,
+    projects,
+    loaded,
+    refused,
+    rosters,
+    settings,
+    isPinned,
+    folderProjectId,
+    resolutions,
+  ]);
 }
 
 /** Shared folders read one roster only while expanded, without fetching sessions. */
@@ -425,6 +451,7 @@ export function useSidebarSharedTeamSessions(
   useSidebarRosterSessionUpdates(
     canRead && !roster.isError && projectId ? [{ projectId, roles: roster.data?.data ?? [] }] : [],
   );
+  const resolutions = useLocalElicitationResolutions();
   const sessions = useMemo<Conversation[]>(() => {
     if (!featureOn || !projectId || roster.isError || refused.has(projectId)) return [];
     const loaded = new Map(
@@ -437,7 +464,10 @@ export function useSidebarSharedTeamSessions(
       const session =
         loaded.get(sessionId) ??
         (role.active_session?.id === sessionId &&
-          identitySessionRow(role.active_session, projectId, ownerId ?? ""));
+          applyLocalElicitationResolutions(
+            [identitySessionRow(role.active_session, projectId, ownerId ?? "")],
+            resolutions,
+          )[0]);
       if (role.retired || !session || (!isPinned(projectId, role) && !needsAttention(session)))
         continue;
       byId.set(session.id, {
@@ -457,6 +487,7 @@ export function useSidebarSharedTeamSessions(
     roster.isError,
     refused,
     isPinned,
+    resolutions,
   ]);
   return {
     sessions,

@@ -16,9 +16,14 @@ import {
 } from "./useFactorySessionRole";
 import { useFactoryLead } from "./useFactoryLead";
 import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
+import {
+  beginLocalElicitationResolution,
+  resetLocalElicitationResolutionsForTests,
+} from "@/lib/localElicitationResolutions";
 
 afterEach(() => {
   cleanup();
+  resetLocalElicitationResolutionsForTests();
   vi.unstubAllGlobals();
   vi.useRealTimers();
   localStorage.clear();
@@ -95,6 +100,68 @@ it("shares one summary-enabled roster request between the reader and board", asy
   await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }));
   expect(requests).toEqual([request, request]);
   expect(result.current.reader.sessions[0]?.id).toBe("lead");
+  unmount();
+  client.clear();
+});
+
+it("holds roster-only rows before filtering owned and shared role attention", async () => {
+  const projectId = "example-project";
+  const role = (id: string, lead: boolean): ProjectIdentity => ({
+    id,
+    name: id,
+    is_lead: lead,
+    instructions: "",
+    session_overrides: {},
+    active_session_id: `${id}-session`,
+    active_session: {
+      id: `${id}-session`,
+      title: id,
+      state: "waiting for approval",
+      pending_elicitations_count: 1,
+      blocked_on: null,
+      updated_at: 1,
+    },
+    created_by_session_id: null,
+    router: false,
+    retired: null,
+  });
+  const roster = { data: [role("orchestrator", true), role("reviewer", false)], next_cursor: null };
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
+  client.setQueryData(factoryKeys.identities(projectId), roster);
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          factory_available: true,
+          features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+        }}
+      >
+        {children}
+      </CapabilitiesProvider>
+    </QueryClientProvider>
+  );
+  const { result, unmount } = renderHook(
+    () => ({
+      owned: useSidebarTeamSessions([], "viewer", projectId),
+      shared: useSidebarSharedTeamSessions(projectId, true, "owner", [], "viewer").sessions,
+    }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.owned).toHaveLength(2));
+  expect(result.current.shared).toHaveLength(2);
+  act(() => {
+    beginLocalElicitationResolution("lead-prompt", ["orchestrator-session"]);
+    beginLocalElicitationResolution("reviewer-prompt", ["reviewer-session"]);
+  });
+  for (const rows of [result.current.owned, result.current.shared]) {
+    expect(rows.map((row) => row.id)).toEqual(["orchestrator-session"]);
+    expect(rows[0].pending_elicitations_count).toBe(0);
+  }
+  expect(client.getQueryData(factoryKeys.identities(projectId))).toEqual(roster);
   unmount();
   client.clear();
 });

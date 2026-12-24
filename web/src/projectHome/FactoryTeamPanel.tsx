@@ -2,15 +2,7 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // A Factory project's team beside its board: the Lead and the active roles, each opening
 // its session. Editing the team opens the full editor, which keeps its own permissions.
 
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useSyncExternalStore,
-  type MouseEvent,
-} from "react";
+import { useEffect, useId, useMemo, useRef, useSyncExternalStore, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
@@ -24,6 +16,11 @@ import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
 import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
+import {
+  applyLocalElicitationResolutions,
+  useLocalElicitationResolutions,
+  useObserveSessionPendingCounts,
+} from "@/lib/localElicitationResolutions";
 import { Link } from "@/lib/routing";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { AttentionDot } from "./FactoryAttentionBadges";
@@ -183,15 +180,27 @@ function fresherRow(listed: Conversation, detail: Conversation | undefined) {
     : listed;
 }
 
-function panelRows(cache: TeamCache, previous?: TeamRows): TeamRows {
+function selectedTeamRows(
+  cache: TeamCache,
+  previous: TeamRows | undefined,
+  rail: boolean,
+): TeamRows {
   let changed: TeamRows | undefined;
   for (const id of cache.ids) {
-    const row = teamSession(cache, id);
+    const row = teamSession(cache, id, rail);
     if (previous && previous.get(id) === row) continue;
     changed ??= new Map(previous);
     changed.set(id, row);
   }
   return changed ?? previous ?? new Map();
+}
+
+function panelRows(cache: TeamCache, previous?: TeamRows): TeamRows {
+  return selectedTeamRows(cache, previous, false);
+}
+
+function railRows(cache: TeamCache, previous?: TeamRows): TeamRows {
+  return selectedTeamRows(cache, previous, true);
 }
 
 export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | undefined) {
@@ -201,22 +210,18 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
     [featureOn, projectId, roles],
   );
   const refused = useRefusedTeams(projects);
-  const needsResponse = useCallback(
-    (cache: TeamCache) => {
-      for (const id of cache.ids) {
-        const row = teamSession(cache, id, true);
-        if (
-          row &&
-          (!row.project_id || row.project_id === projectId) &&
-          getSessionState(row)?.kind === "awaiting"
-        )
-          return true;
-      }
-      return false;
-    },
-    [projectId],
+  const rows = useTeamCache(featureOn && !refused.has(projectId) ? roles : undefined, railRows);
+  const rawRows = useMemo(
+    () => [...rows.values()].filter((row): row is Conversation => Boolean(row)),
+    [rows],
   );
-  return useTeamCache(featureOn && !refused.has(projectId) ? roles : undefined, needsResponse);
+  useObserveSessionPendingCounts(rawRows);
+  const resolutions = useLocalElicitationResolutions();
+  return applyLocalElicitationResolutions(rawRows, resolutions).some(
+    (row) =>
+      (!row.project_id || row.project_id === projectId) &&
+      getSessionState(row)?.kind === "awaiting",
+  );
 }
 
 /**
@@ -455,7 +460,11 @@ function TeamMemberRow({
   onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
-  const row = useTeamSessionRow(sessionId, listed);
+  const rawRow = useTeamSessionRow(sessionId, listed);
+  const rawRows = useMemo(() => (rawRow ? [rawRow] : []), [rawRow]);
+  useObserveSessionPendingCounts(rawRows);
+  const resolutions = useLocalElicitationResolutions();
+  const row = rawRow ? applyLocalElicitationResolutions(rawRows, resolutions)[0] : rawRow;
   const status = teamSessionStatus(row);
   const metadataId = useId();
   const summary = identity.active_session;

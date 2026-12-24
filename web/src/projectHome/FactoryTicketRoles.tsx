@@ -24,6 +24,11 @@ import {
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
+import {
+  applyLocalElicitationResolutions,
+  useLocalElicitationResolutions,
+  useObserveSessionPendingCounts,
+} from "@/lib/localElicitationResolutions";
 import { findCachedListRow } from "@/lib/sessionListCache";
 import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
@@ -246,7 +251,13 @@ function SessionCard({
   }, [returnFocus, onFocusReturned]);
   const { query, denied } = useTicketSessionRow(card.sessionId);
   const session = query.data;
-  const badgeRows = useMemo(() => (session ? [session] : []), [session]);
+  const rawBadgeRows = useMemo(() => (session ? [session] : []), [session]);
+  useObserveSessionPendingCounts(rawBadgeRows);
+  const localResolutions = useLocalElicitationResolutions();
+  const badgeRows = useMemo(
+    () => applyLocalElicitationResolutions(rawBadgeRows, localResolutions),
+    [rawBadgeRows, localResolutions],
+  );
   const [state] = useSessionBadgeStates(badgeRows);
   // A refusal, or no read yet that succeeded, is unavailable; a failed refresh keeps its row.
   const unavailable = denied || (query.isError && query.dataUpdatedAt === 0);

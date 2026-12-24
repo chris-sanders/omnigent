@@ -17,6 +17,13 @@ import { FALLBACK_SERVER_INFO, resolveServerInfo } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
+import {
+  ACKNOWLEDGED_HOLD_CAP_MS,
+  acknowledgeLocalElicitationResolution,
+  beginLocalElicitationResolution,
+  cancelLocalElicitationResolution,
+  resetLocalElicitationResolutionsForTests,
+} from "@/lib/localElicitationResolutions";
 import { WIRE_STREAMED_ROW, wireListRow } from "@/test/sessionListWire";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { useSidebarSharedTeamSessions } from "./useFactorySessionRole";
@@ -125,6 +132,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  resetLocalElicitationResolutionsForTests();
   for (const stop of unwatch) stop();
   sessionUpdatesSocket.stop();
   TeamSocket.instances = [];
@@ -388,6 +396,56 @@ it("follows a listed role session through its states without any request", () =>
   expect(within(reviewer()).getByText("Disconnected")).toHaveClass("sr-only");
   expect(within(reviewer()).getByRole("img", { name: "Host disconnected" })).toBeVisible();
   expect(sessionReads).toEqual([]);
+});
+
+it("holds a Team member and rail until failure, a new prompt, or the cap", () => {
+  vi.useFakeTimers();
+  setSession({ status: "running", pending_elicitations_count: 1 });
+  const rail = renderHook(() => useTeamAttention(PROJECT_ID, members), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    ),
+  });
+  renderTeam(true);
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(rail.result.current).toBe(true);
+
+  let token = 0;
+  act(() => {
+    token = beginLocalElicitationResolution("prompt", ["reviewer-1"]);
+  });
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
+  expect(rail.result.current).toBe(false);
+  expect(
+    client.getQueryData<{ pages: { data: Conversation[] }[] }>(LIST_KEY)?.pages[0].data[0],
+  ).toMatchObject({ pending_elicitations_count: 1 });
+  act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
+  expect(rail.result.current).toBe(false);
+
+  act(() => cancelLocalElicitationResolution("prompt", token));
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(rail.result.current).toBe(true);
+  act(() => {
+    token = beginLocalElicitationResolution("prompt", ["reviewer-1"]);
+    acknowledgeLocalElicitationResolution("prompt", token);
+  });
+  act(() => setSession({ status: "running", pending_elicitations_count: 2 }));
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(rail.result.current).toBe(true);
+  act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
+  act(() => {
+    token = beginLocalElicitationResolution("replacement", ["reviewer-1"]);
+    acknowledgeLocalElicitationResolution("replacement", token);
+  });
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
+  act(() => vi.advanceTimersByTime(ACKNOWLEDGED_HOLD_CAP_MS));
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(rail.result.current).toBe(true);
 });
 
 it("reads global and pinned session caches for different team roles", () => {

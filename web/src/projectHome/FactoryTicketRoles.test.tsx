@@ -21,6 +21,11 @@ import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
+import {
+  beginLocalElicitationResolution,
+  getLocalElicitationResolutions,
+  resetLocalElicitationResolutionsForTests,
+} from "@/lib/localElicitationResolutions";
 
 async function pollingPolicy(enabled: boolean) {
   const info = await resolveServerInfo();
@@ -62,6 +67,7 @@ function Readable({ sessionId = "card-session" }: { sessionId?: string | null })
 
 afterEach(() => {
   cleanup();
+  resetLocalElicitationResolutionsForTests();
   sessionUpdatesSocket.stop();
   clearRecentlyCreated();
   clearSessionMuteState();
@@ -71,7 +77,7 @@ afterEach(() => {
 });
 
 async function renderRoleRows(
-  responseReason?: "question" | "approval" | "terminal" | "terminal-question",
+  responseReason?: "question" | "approval" | "approval-question" | "terminal" | "terminal-question",
   harness: string | null = null,
 ) {
   const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
@@ -116,7 +122,8 @@ async function renderRoleRows(
                 status: terminalWait ? "running" : "idle",
                 blocked_on: terminalWait ? TERMINAL_PROMPT_BLOCKED_ON : null,
               }),
-              pending_elicitations: responseReason === "approval" ? [{}] : [],
+              pending_elicitations:
+                responseReason === "approval" || responseReason === "approval-question" ? [{}] : [],
             }
           : url.pathname.endsWith("/sessions")
             ? {
@@ -143,7 +150,9 @@ async function renderRoleRows(
             ticketId="ticket"
             labels={[{ key: "assignee", value: reviewerName }]}
             ask={
-              responseReason === "question" || responseReason === "terminal-question"
+              responseReason === "question" ||
+              responseReason === "approval-question" ||
+              responseReason === "terminal-question"
                 ? {
                     reason: "question",
                     question: "Which approach?",
@@ -935,6 +944,39 @@ it("opens a session by clicking its row", async () => {
   expect(screen.getByLabelText("Location")).toHaveTextContent(/^\/c\/helper-session$/);
   unmount();
   client.clear();
+});
+
+it("holds a backfill-only approval without hiding an independent ticket question", async () => {
+  const approval = await renderRoleRows("approval");
+  const status = within(approval.helper).getByTestId("factory-role-status");
+  await waitFor(() => expect(status).toHaveTextContent("Needs response"));
+  act(() => beginLocalElicitationResolution("approval", ["helper-session"]));
+  expect(status).toBeEmptyDOMElement();
+  expect(approval.helper).not.toHaveClass("bg-brand-accent/10");
+  expect(approval.client.getQueryData(["conversation-backfill", "helper-session"])).toMatchObject({
+    pending_elicitations_count: 1,
+  });
+  approval.unmount();
+  approval.client.clear();
+  resetLocalElicitationResolutionsForTests();
+
+  const question = await renderRoleRows("approval-question");
+  await waitFor(() =>
+    expect(question.client.getQueryData(["conversation-backfill", "helper-session"])).toMatchObject(
+      { pending_elicitations_count: 1 },
+    ),
+  );
+  act(() => beginLocalElicitationResolution("approval", ["helper-session"]));
+  expect(getLocalElicitationResolutions().heldBySession.get("helper-session")).toEqual({
+    answers: 1,
+    observedCount: 1,
+  });
+  expect(within(question.helper).getByTestId("factory-role-status")).toHaveTextContent(
+    "Needs response",
+  );
+  expect(question.helper).toHaveClass("bg-brand-accent/10");
+  question.unmount();
+  question.client.clear();
 });
 
 it.each([

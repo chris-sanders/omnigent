@@ -2,7 +2,7 @@
 // reflects them, the POST fails, or a timeout passes. Never write the overlay to the
 // react-query cache, so a stream frame already in flight cannot revert an answer.
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 
 /** Stop holding a verdict whose POST has not returned after this long. */
@@ -38,6 +38,14 @@ export interface LocalElicitationResolutions {
 // Insertion order is the age order: a re-begun elicitation moves to the end.
 const holds = new Map<string, Hold>();
 let lastObservedCounts = new Map<string, number>();
+type PendingCountRow = Pick<Conversation, "id" | "pending_elicitations_count"> &
+  Partial<Pick<Conversation, "updated_at" | "pending_elicitations_revision">>;
+interface CountSource {
+  rows: readonly PendingCountRow[];
+  summary: boolean;
+}
+let sidebarRows: readonly PendingCountRow[] = [];
+const additionalRows = new Map<symbol, CountSource>();
 const listeners = new Set<() => void>();
 const EMPTY_RESOLUTIONS: LocalElicitationResolutions = {
   heldBySession: new Map(),
@@ -155,12 +163,40 @@ export function cancelLocalElicitationResolution(elicitationId: string, token: n
  *
  * @param rows - Loaded session rows with the server's pending counts.
  */
-export function observeSessionPendingCounts(
-  rows: readonly Pick<Conversation, "id" | "pending_elicitations_count">[],
-): void {
+export function observeSessionPendingCounts(rows: readonly PendingCountRow[]): void {
+  sidebarRows = rows;
+  reconcileObservedCounts();
+}
+
+function reconcileObservedCounts(reconcileHolds = true): void {
   const previousCounts = lastObservedCounts;
-  const currentCounts = new Map<string, number>();
-  for (const row of rows) currentCounts.set(row.id, row.pending_elicitations_count ?? 0);
+  const selected = new Map<string, { row: PendingCountRow; summary: boolean }>();
+  for (const source of [...additionalRows.values(), { rows: sidebarRows, summary: false }]) {
+    for (const row of source.rows) {
+      const previous = selected.get(row.id);
+      if (previous) {
+        const revision = row.pending_elicitations_revision;
+        const previousRevision = previous.row.pending_elicitations_revision;
+        if (
+          revision !== undefined &&
+          previousRevision !== undefined &&
+          revision !== previousRevision
+        ) {
+          if (revision < previousRevision) continue;
+        } else if ((row.updated_at ?? 0) !== (previous.row.updated_at ?? 0)) {
+          if ((row.updated_at ?? 0) < (previous.row.updated_at ?? 0)) continue;
+        } else if (source.summary && !previous.summary) continue;
+      }
+      selected.set(row.id, { row, summary: source.summary });
+    }
+  }
+  const currentCounts = new Map(
+    [...selected].map(([id, { row }]) => [id, row.pending_elicitations_count ?? 0]),
+  );
+  if (!reconcileHolds) {
+    lastObservedCounts = currentCounts;
+    return;
+  }
   let changed = false;
   for (const [sessionId, count] of currentCounts) {
     const previousCount = previousCounts.get(sessionId) ?? heldCount(sessionId);
@@ -177,6 +213,28 @@ export function observeSessionPendingCounts(
   }
   lastObservedCounts = currentCounts;
   if (changed) publish();
+}
+
+/** Observe raw rows that can be present without a sidebar list row. */
+export function useObserveSessionPendingCounts(
+  rows: readonly PendingCountRow[],
+  summary = false,
+): void {
+  const source = useRef(Symbol());
+  useEffect(() => {
+    // Most recently updated supplemental source wins when versions tie.
+    additionalRows.delete(source.current);
+    additionalRows.set(source.current, { rows, summary });
+    reconcileObservedCounts();
+  }, [rows, summary]);
+  useEffect(() => {
+    const key = source.current;
+    return () => {
+      additionalRows.delete(key);
+      // Unmounting a reader is not a server count drop.
+      reconcileObservedCounts(false);
+    };
+  }, []);
 }
 
 /**
@@ -267,6 +325,8 @@ export function useLocalElicitationResolutions(): LocalElicitationResolutions {
 export function resetLocalElicitationResolutionsForTests(): void {
   for (const hold of holds.values()) clearTimeout(hold.timer);
   holds.clear();
+  sidebarRows = [];
+  additionalRows.clear();
   lastObservedCounts = new Map();
   publish();
 }

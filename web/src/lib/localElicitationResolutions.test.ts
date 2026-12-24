@@ -1,3 +1,4 @@
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
@@ -11,6 +12,7 @@ import {
   getLocalElicitationResolutions,
   observeSessionPendingCounts,
   resetLocalElicitationResolutionsForTests,
+  useObserveSessionPendingCounts,
 } from "./localElicitationResolutions";
 
 function row(id: string, pendingCount: number | undefined): Conversation {
@@ -46,8 +48,44 @@ describe("local elicitation resolutions", () => {
   });
 
   afterEach(() => {
+    cleanup();
     resetLocalElicitationResolutionsForTests();
     vi.useRealTimers();
+  });
+
+  it("merges roster and detail observations with sidebar counts without erasing either", () => {
+    const roster = [row("roster", 1)];
+    const detail = [row("detail", 1)];
+    const sidebar = [row("sidebar", 1)];
+    renderHook(() => useObserveSessionPendingCounts(roster, true));
+    renderHook(() => useObserveSessionPendingCounts(detail));
+    observeSessionPendingCounts(sidebar);
+    beginLocalElicitationResolution("a", ["roster"]);
+    beginLocalElicitationResolution("b", ["detail"]);
+    beginLocalElicitationResolution("c", ["sidebar"]);
+    expect(displayedCounts([...roster, ...detail, ...sidebar])).toEqual({
+      roster: 0,
+      detail: 0,
+      sidebar: 0,
+    });
+    observeSessionPendingCounts(sidebar);
+    expect(displayedCounts([...roster, ...detail, ...sidebar])).toEqual({
+      roster: 0,
+      detail: 0,
+      sidebar: 0,
+    });
+  });
+
+  it("uses a fresher detail count and does not count reader unmount as a drop", () => {
+    const stale = [{ ...row("session", 1), pending_elicitations_revision: 1 }];
+    const fresh = [{ ...row("session", 2), pending_elicitations_revision: 2 }];
+    observeSessionPendingCounts(stale);
+    const detail = renderHook(() => useObserveSessionPendingCounts(fresh));
+    beginLocalElicitationResolution("a", ["session"]);
+    expect(displayedCounts(fresh)).toEqual({ session: 1 });
+    act(() => detail.unmount());
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+    expect(displayedCounts(fresh)).toEqual({ session: 1 });
   });
 
   it("subtracts a held answer from the count of the session it belongs to", () => {
